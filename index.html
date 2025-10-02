@@ -1,0 +1,731 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Sprinkler Profit Margin Calculator</title>
+  <meta name="description" content="Calculate profit, log to Google Sheets, and track monthly sprinkler job margins.">
+  <script src="https://cdn.tailwindcss.com"></script>
+  <!-- Firebase Imports -->
+  <script type="module">
+    import { initializeApp, setLogLevel } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+    import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged, setPersistence, browserLocalPersistence } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+    import { getFirestore, doc, setDoc, onSnapshot, collection, query } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+    // ======= QUICK CONFIG (edit these two lines) =======
+    // 1) Paste your Apps Script Web App URL below after you deploy it (README has steps).
+    const GOOGLE_SHEETS_API_URL = "REPLACE_WITH_YOUR_APPS_SCRIPT_WEB_APP_URL";
+    // 2) If you’re hosting this inside a platform that injects these values, they’ll be defined.
+    const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+    const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : null;
+    const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+    // ===================================================
+
+    // Enable verbose Firebase logs while you test.
+    setLogLevel('Debug');
+
+    let db, auth;
+    let userId = '';
+    let isAuthReady = false;
+    let currentMonth = new Date().getMonth();
+    let currentYear = new Date().getFullYear();
+    let currentCalculations = [];
+
+    // Dynamic path for Firestore storage
+    window.COLLECTION_PATH = '';
+
+    // --- PRICING & CONSTANTS (exact values) ---
+    const FIXED_DEDUCTION = 650.00;
+    const FLORIDA_SALES_TAX_RATE = 0.135; // 13.5%
+
+    const costs = {
+      electrical: {
+        'Rainbird Timer 4 zone': 98.00,
+        'Rainbird timer 6 Zone': 105.00,
+        'Rainbird Timer 8 zone': 120.00,
+        'Orbit Pump start relay': 55.00,
+        'Wired Rain Sensor': 19.00,
+        'Wireless Rain Sensor': 76.00,
+        'K rain 110v timer': 85.00,
+        'K rain 220v timer': 95.00
+      },
+      pipe: {
+        '1/2\" PVC PIPE ft': 0.13,
+        '3/4\" PVC PIPE 1ft': 0.15,
+        '1\" PVC PIPE 1ft': 0.17,
+        '1 1/4\" PVC PIPE 1ft': 0.21,
+        '1 1/2\" PVC PIPE 1ft': 0.21,
+        '2\" PVC PIPE 1ft': 0.25
+      },
+      // Per item / per foot
+      couplings: 1.75,
+      sprinklers: 3.00,
+      drip: 0.30,
+      swing_pipe: 0.22
+    };
+
+    const electricalOptions = Object.keys(costs.electrical).map(key => `<option value="${key}">${key}</option>`).join('');
+    const pipeOptions = Object.keys(costs.pipe).map(key => `<option value="${key}">${key}</option>`).join('');
+
+    // --- FIREBASE INIT ---
+    const initializeFirebase = async () => {
+      try {
+        if (!firebaseConfig) {
+          console.warn("Firebase config missing — app will run without Firestore.");
+          isAuthReady = true;
+          return;
+        }
+        const app = initializeApp(firebaseConfig);
+        db = getFirestore(app);
+        auth = getAuth(app);
+        await setPersistence(auth, browserLocalPersistence);
+
+        if (initialAuthToken) {
+          await signInWithCustomToken(auth, initialAuthToken);
+        } else {
+          await signInAnonymously(auth);
+        }
+
+        onAuthStateChanged(auth, (user) => {
+          if (user) {
+            userId = user.uid;
+            window.COLLECTION_PATH = `/artifacts/${appId}/users/${userId}/profit_calculations`;
+            isAuthReady = true;
+            console.log("Firebase initialized. User ID:", userId);
+            setupSnapshotListener();
+          } else {
+            console.log("User signed out or failed to sign in.");
+            isAuthReady = true;
+          }
+        });
+      } catch (err) {
+        console.error("Firebase init error:", err);
+        isAuthReady = true;
+      }
+    };
+
+    const setupSnapshotListener = () => {
+      try {
+        if (!db || !window.COLLECTION_PATH) return;
+        const q = query(collection(db, window.COLLECTION_PATH));
+        onSnapshot(q, (snapshot) => {
+          const arr = [];
+          snapshot.forEach((d) => arr.push({ id: d.id, ...d.data() }));
+          arr.sort((a, b) => b.timestamp - a.timestamp);
+          currentCalculations = arr;
+          renderCalendar(currentMonth, currentYear);
+          renderHistoryTable();
+        }, (error) => console.error("Firestore listen error:", error));
+      } catch (e) {
+        console.error(e);
+      }
+    };
+
+    const saveCalculation = async (data) => {
+      if (!db || !window.COLLECTION_PATH || !isAuthReady) return false;
+      try {
+        const ref = doc(collection(db, window.COLLECTION_PATH));
+        await setDoc(ref, { ...data, timestamp: Date.now() });
+        return true;
+      } catch (e) {
+        console.error("Error adding document:", e);
+        return false;
+      }
+    };
+
+    // --- HELPERS ---
+    const showStep = (id) => {
+      ['step-greeting', 'step-materials', 'step-results'].forEach(k => {
+        const el = document.getElementById(k);
+        if (el) el.classList.add('hidden');
+      });
+      document.getElementById(id)?.classList.remove('hidden');
+    };
+
+    const getGreeting = () => {
+      const h = new Date().getHours();
+      if (h < 12) return "Good morning";
+      if (h < 18) return "Good afternoon";
+      return "Good evening";
+    };
+
+    const showError = (msg) => {
+      const box = document.getElementById('error-message');
+      if (!box) return;
+      box.textContent = msg;
+      box.classList.remove('hidden');
+      setTimeout(() => box.classList.add('hidden'), 5500);
+    };
+
+    const addDynamicInput = (type) => {
+      const container = document.getElementById(`${type}-container`);
+      const count = (container.querySelectorAll('.dynamic-input').length || 0) + 1;
+      const div = document.createElement('div');
+      div.className = 'flex items-center space-x-2 dynamic-input mb-3';
+      div.dataset.type = type;
+
+      if (type === 'electrical') {
+        div.innerHTML = `
+          <select data-type="select" class="flex-grow p-3 border border-gray-300 rounded-lg shadow-sm focus:ring-sky-500 focus:border-sky-500 bg-white">
+            <option value="" disabled selected>Select Electrical Item</option>
+            ${electricalOptions}
+          </select>
+          <button type="button" class="text-red-500 hover:text-red-700 p-2" data-action="remove-dynamic" title="Remove">
+            ✕
+          </button>`;
+      } else {
+        const idQty = `${type}-qty-${count}`;
+        div.innerHTML = `
+          <select data-type="select" class="w-1/2 p-3 border border-gray-300 rounded-lg shadow-sm focus:ring-sky-500 focus:border-sky-500 bg-white">
+            <option value="" disabled selected>Select Pipe Type</option>
+            ${pipeOptions}
+          </select>
+          <div class="flex items-center w-1/2 bg-white border border-gray-300 rounded-lg shadow-sm">
+            <button type="button" class="qty-btn p-3 text-lg font-bold text-gray-600 rounded-l-lg hover:bg-gray-100" data-action="decrement" data-target="${idQty}">-</button>
+            <input type="number" id="${idQty}" data-type="qty" data-unit="ft" min="0" value="0" class="w-full text-center p-3 focus:outline-none bg-transparent" placeholder="Feet">
+            <button type="button" class="qty-btn p-3 text-lg font-bold text-gray-600 rounded-r-lg hover:bg-gray-100" data-action="increment" data-target="${idQty}">+</button>
+          </div>
+          <button type="button" class="text-red-500 hover:text-red-700 p-2" data-action="remove-dynamic" title="Remove">
+            ✕
+          </button>`;
+      }
+      container.appendChild(div);
+    };
+
+    const updateQty = (id, action) => {
+      const el = document.getElementById(id);
+      if (!el) return;
+      let v = parseFloat(el.value) || 0;
+      if (action === 'increment') v++;
+      if (action === 'decrement' && v > 0) v--;
+      el.value = v;
+    };
+
+    const calculateProfit = (sellingPrice, materials) => {
+      let totalMaterialCost = 0;
+      const breakdown = [];
+
+      // dynamic
+      materials.dynamic.forEach(item => {
+        let unitCost = 0, itemCost = 0, unitLabel = 'unit';
+        if (item.type === 'electrical') {
+          unitCost = costs.electrical[item.name] || 0;
+          itemCost = unitCost;
+        } else if (item.type === 'pipe') {
+          unitCost = costs.pipe[item.name] || 0;
+          itemCost = unitCost * (item.qty || 0);
+          unitLabel = 'ft';
+        }
+        totalMaterialCost += itemCost;
+        breakdown.push({ name: item.name, qty: item.qty || 1, unitCost, totalCost: itemCost, unit: unitLabel });
+      });
+
+      // static
+      Object.keys(materials.static).forEach(key => {
+        const qty = materials.static[key] || 0;
+        const unitCost = costs[key] || 0;
+        const itemCost = qty * unitCost;
+        totalMaterialCost += itemCost;
+        const unit = (key === 'drip' || key === 'swing_pipe') ? 'ft' : 'item';
+        const name = key.charAt(0).toUpperCase() + key.slice(1);
+        breakdown.push({ name, qty, unitCost, totalCost: itemCost, unit });
+      });
+
+      const materialCost = totalMaterialCost;
+      const costAfterDeduction = materialCost + FIXED_DEDUCTION;
+      const salesTax = costAfterDeduction * FLORIDA_SALES_TAX_RATE;
+      const totalExpenses = costAfterDeduction + salesTax;
+      const netProfit = sellingPrice - totalExpenses;
+      const profitMargin = (netProfit / sellingPrice) * 100;
+
+      return { sellingPrice, materialCost, fixedDeduction: FIXED_DEDUCTION, salesTax, totalExpenses, netProfit, profitMargin, materialCostBreakdown: breakdown };
+    };
+
+    const generateBreakdownHTML = (arr) => {
+      const items = arr.filter(i => (i.qty || 0) > 0 && (i.totalCost || 0) > 0).map(i => `
+        <li class="flex justify-between py-1 border-b border-gray-100 text-sm">
+          <span class="text-gray-600">${i.name} (${i.qty} ${i.unit})</span>
+          <span class="font-medium text-gray-800">$${i.totalCost.toFixed(2)}</span>
+        </li>`).join('');
+      return items ? `<ul class="space-y-1">${items}</ul>` : '<p class="text-sm text-gray-500">No variable materials used in this calculation.</p>';
+    };
+
+    // --- GOOGLE SHEETS LOGGING ---
+    const logToGoogleSheets = async (data) => {
+      const btn = document.getElementById('log-to-sheets-btn');
+      if (btn) { btn.disabled = true; btn.textContent = 'Logging...'; }
+      try {
+        const payload = {
+          ...data,
+          ElectricalItems: data.materials.dynamic.filter(i => i.type === 'electrical').map(i => i.name).join('; '),
+          PipeItems: data.materials.dynamic.filter(i => i.type === 'pipe').map(i => `${i.name} (${i.qty}ft)`).join('; ')
+        };
+        delete payload.materialCostBreakdown;
+
+        const res = await fetch(GOOGLE_SHEETS_API_URL, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload)
+        });
+        if (!res.ok) throw new Error(`Network ${res.status}`);
+        const json = await res.json();
+        if (json.result === 'success') showError(`✅ Logged to Google Sheet (row ${json.row})`);
+        else showError(`❌ Sheet error: ${json.error || 'Unknown'}`);
+      } catch (e) {
+        showError(`❌ Failed to log to Google Sheets. Check your Web App URL. (${e.message})`);
+      } finally {
+        if (btn) { btn.disabled = false; btn.textContent = 'Log to Google Sheets (Automated)'; }
+      }
+    };
+
+    // --- UI WIRING ---
+    window.onload = function () {
+      document.getElementById('greeting-text').textContent = getGreeting();
+      initializeFirebase();
+      showStep('step-greeting');
+      currentMonth = new Date().getMonth();
+      currentYear = new Date().getFullYear();
+    };
+
+    document.addEventListener('click', (e) => {
+      const t = e.target;
+
+      if (t.id === 'submit-price') {
+        const price = parseFloat(document.getElementById('selling-price').value);
+        if (price > 0) showStep('step-materials');
+        else showError("Please enter a valid Selling Price to continue.");
+      }
+
+      if (t.id === 'calculate-profit-btn') {
+        handleCalculation(true); // auto-log enabled
+      }
+
+      if (t.id === 'start-new-calc-btn') { resetCalculator(); }
+
+      if (t.dataset.addType) addDynamicInput(t.dataset.addType);
+      if (t.classList.contains('qty-btn')) updateQty(t.dataset.target, t.dataset.action);
+      if (t.dataset.action === 'remove-dynamic') t.closest('.dynamic-input')?.remove();
+
+      if (t.id === 'prev-month-btn') navigateCalendar(-1);
+      if (t.id === 'next-month-btn') navigateCalendar(1);
+
+      if (t.id === 'export-pdf-btn') exportToPDF();
+      if (t.id === 'log-to-sheets-btn') {
+        const last = currentCalculations[0];
+        if (last) logToGoogleSheets(last);
+        else showError("No calculation data found to log.");
+      }
+
+      if (t.id === 'generate-job-desc-btn') {
+        if (window.lastCalculatedMaterials) generateJobDescription(window.lastCalculatedMaterials);
+        else showError("Please run a calculation first before generating a description.");
+      }
+    });
+
+    const handleCalculation = async (autoLog = false) => {
+      const sellingPrice = parseFloat(document.getElementById('selling-price').value);
+      if (isNaN(sellingPrice) || sellingPrice <= 0) { showError("Please enter a valid Selling Price."); return; }
+
+      const dynamicMaterials = [];
+      document.querySelectorAll('.dynamic-input').forEach(div => {
+        const type = div.dataset.type;
+        const select = div.querySelector('[data-type="select"]');
+        const qtyInput = div.querySelector('[data-type="qty"]');
+        const name = select ? select.value : null;
+        const qty = qtyInput ? parseFloat(qtyInput.value) : 1;
+        if (name) dynamicMaterials.push({ type, name, qty });
+      });
+
+      const staticMaterials = {
+        couplings: parseFloat(document.getElementById('couplings-qty').value) || 0,
+        drip: parseFloat(document.getElementById('drip-qty').value) || 0,
+        swing_pipe: parseFloat(document.getElementById('swing-pipe-qty').value) || 0,
+        sprinklers: parseFloat(document.getElementById('sprinklers-qty').value) || 0,
+      };
+
+      const materialsUsed = { dynamic: dynamicMaterials, static: staticMaterials };
+      const result = calculateProfit(sellingPrice, materialsUsed);
+
+      // Render results
+      document.getElementById('result-selling-price').textContent = `$${result.sellingPrice.toFixed(2)}`;
+      document.getElementById('result-material-cost').textContent = `$${result.materialCost.toFixed(2)}`;
+      document.getElementById('result-fixed-deduction').textContent = `$${result.fixedDeduction.toFixed(2)}`;
+      document.getElementById('result-sales-tax').textContent = `$${result.salesTax.toFixed(2)}`;
+      document.getElementById('result-total-expenses').textContent = `$${result.totalExpenses.toFixed(2)}`;
+
+      const profitEl = document.getElementById('result-net-profit');
+      profitEl.textContent = `$${result.netProfit.toFixed(2)}`;
+      profitEl.classList.toggle('text-red-500', result.netProfit < 0);
+      profitEl.classList.toggle('text-green-600', result.netProfit >= 0);
+
+      const marginEl = document.getElementById('result-profit-margin');
+      marginEl.textContent = `${result.profitMargin.toFixed(1)}%`
+      marginEl.classList.toggle('text-red-500', result.netProfit < 0);
+      marginEl.classList.toggle('text-green-600', result.netProfit >= 0);
+
+      document.getElementById('material-breakdown').innerHTML = generateBreakdownHTML(result.materialCostBreakdown);
+
+      // Persist
+      const logData = { ...result, materials: materialsUsed, date: new Date().toISOString().split('T')[0] };
+      await saveCalculation(logData);
+
+      // Auto-log to Google Sheets right after each calculation
+      if (autoLog && GOOGLE_SHEETS_API_URL && GOOGLE_SHEETS_API_URL.startsWith('http')) {
+        logToGoogleSheets(logData);
+      }
+
+      // Reset description & stash materials
+      document.getElementById('job-description-text').textContent = '';
+      document.getElementById('job-description-card').classList.add('hidden');
+      window.lastCalculatedMaterials = materialsUsed;
+
+      showStep('step-results');
+    };
+
+    // Calendar & History
+    const renderHistoryTable = () => {
+      const tbody = document.getElementById('history-table-body');
+      if (!tbody) return;
+      const rows = currentCalculations.slice(0, 10).map((calc, i) => {
+        const d = new Date(calc.timestamp);
+        const netColor = calc.netProfit < 0 ? 'text-red-500' : 'text-green-600';
+        return `<tr class="border-b hover:bg-gray-50">
+          <td class="px-6 py-3 text-sm text-gray-900">${i + 1}</td>
+          <td class="px-6 py-3 text-sm text-gray-500">${d.toLocaleDateString()} ${d.toLocaleTimeString()}</td>
+          <td class="px-6 py-3 text-sm text-gray-500">$${calc.sellingPrice.toFixed(2)}</td>
+          <td class="px-6 py-3 text-sm text-gray-500">$${calc.totalExpenses.toFixed(2)}</td>
+          <td class="px-6 py-3 text-sm font-bold ${netColor}">$${calc.netProfit.toFixed(2)}</td>
+          <td class="px-6 py-3 text-sm font-medium ${netColor}">${calc.profitMargin.toFixed(1)}%</td>
+        </tr>`;
+      }).join('');
+      tbody.innerHTML = rows;
+    };
+
+    const renderCalendar = (month, year) => {
+      const today = new Date();
+      const firstDay = new Date(year, month, 1).getDay();
+      const daysInMonth = new Date(year, month + 1, 0).getDate();
+      const header = document.getElementById('calendar-month-year');
+      const grid = document.getElementById('calendar-grid');
+      const monthlyGross = document.getElementById('monthly-gross-revenue');
+      const monthlyProfit = document.getElementById('monthly-total-profit');
+
+      header.textContent = new Date(year, month).toLocaleString('default', { month: 'long', year: 'numeric' });
+      grid.innerHTML = '';
+
+      const daily = {};
+      let gross = 0, profit = 0;
+      currentCalculations.forEach(c => {
+        const dt = new Date(c.timestamp);
+        if (dt.getMonth() === month && dt.getFullYear() === year) {
+          const day = dt.getDate();
+          daily[day] = (daily[day] || 0) + c.netProfit;
+          gross += c.sellingPrice;
+          profit += c.netProfit;
+        }
+      });
+      monthlyGross.textContent = `$${gross.toFixed(2)}`;
+      monthlyProfit.textContent = `$${profit.toFixed(2)}`;
+      monthlyProfit.classList.toggle('text-red-500', profit < 0);
+      monthlyProfit.classList.toggle('text-green-600', profit >= 0);
+
+      for (let i = 0; i < firstDay; i++) {
+        grid.innerHTML += `<div class="w-full h-16 bg-gray-50 p-2 border border-gray-100 rounded-lg opacity-50"></div>`;
+      }
+      for (let d = 1; d <= daysInMonth; d++) {
+        const isToday = d === today.getDate() && month === today.getMonth() && year === today.getFullYear();
+        const profitVal = daily[d] || 0;
+        const color = profitVal < 0 ? 'text-red-600' : 'text-green-600';
+        const txt = profitVal !== 0 ? `$${profitVal.toFixed(2)}` : '';
+        grid.innerHTML += `<div class="w-full h-16 p-2 border border-gray-200 rounded-lg shadow-sm flex flex-col justify-between ${isToday ? 'bg-sky-100 border-sky-500 ring-2 ring-sky-300' : 'bg-white hover:bg-gray-50'}">
+          <div class="text-xs font-semibold ${isToday ? 'text-sky-700' : 'text-gray-900'}">${d}</div>
+          <div class="text-right text-sm font-bold ${color}">${txt}</div>
+        </div>`;
+      }
+    };
+
+    const navigateCalendar = (dir) => {
+      currentMonth += dir;
+      if (currentMonth > 11) { currentMonth = 0; currentYear++; }
+      else if (currentMonth < 0) { currentMonth = 11; currentYear--; }
+      renderCalendar(currentMonth, currentYear);
+    };
+
+    // PDF
+    const exportToPDF = () => {
+      const { jsPDF } = window.jspdf;
+      const doc = new jsPDF('p', 'mm', 'a4');
+      let y = 10;
+      doc.setFontSize(18); doc.text("Sprinkler Profit Analysis Report", 10, y); y += 8;
+      doc.setFontSize(12); doc.text(`Report Date: ${new Date().toLocaleDateString()}`, 10, y); y += 10;
+
+      const resultsData = [
+        ['Job Selling Price:', document.getElementById('result-selling-price').textContent],
+        ['Total Material Cost:', document.getElementById('result-material-cost').textContent],
+        ['Fixed Deduction:', document.getElementById('result-fixed-deduction').textContent],
+        ['Florida Sales Tax (13.5%):', document.getElementById('result-sales-tax').textContent],
+        ['Total Job Expenses:', document.getElementById('result-total-expenses').textContent],
+        ['NET PROFIT:', document.getElementById('result-net-profit').textContent],
+        ['PROFIT MARGIN:', document.getElementById('result-profit-margin').textContent],
+      ];
+
+      doc.autoTable({ startY: y, head: [['Metric', 'Value']], body: resultsData, theme: 'striped', headStyles: { fillColor: [30, 144, 255] }, margin: { left: 10, right: 10 } });
+      y = doc.autoTable.previous.finalY + 10;
+      doc.setFontSize(14); doc.text("Material Cost Breakdown", 10, y); y += 7;
+
+      const rows = [];
+      document.querySelectorAll('#material-breakdown li').forEach(li => {
+        const txt = li.textContent;
+        const idx = txt.lastIndexOf('$');
+        if (idx > -1) rows.push([txt.slice(0, idx).trim(), '$' + txt.slice(idx + 1).trim()]);
+      });
+
+      if (rows.length) {
+        doc.autoTable({ startY: y, head: [['Item', 'Cost']], body: rows, theme: 'grid', margin: { left: 10, right: 10 } });
+      } else {
+        doc.setFontSize(10); doc.text("No variable materials used.", 10, y);
+      }
+      doc.save('Sprinkler_Profit_Report.pdf');
+    };
+
+    // Gemini (optional)
+    const generateJobDescription = async (materials) => {
+      const card = document.getElementById('job-description-card');
+      const text = document.getElementById('job-description-text');
+      const btn = document.getElementById('generate-job-desc-btn');
+      text.textContent = 'Generating description...';
+      card.classList.remove('hidden'); btn.disabled = true; btn.classList.add('opacity-50');
+
+      try {
+        const compiled = [
+          ...materials.dynamic.filter(i => i.type === 'electrical').map(i => `${i.name} (1 unit)`),
+          ...materials.dynamic.filter(i => i.type === 'pipe').map(i => `${i.name} (${i.qty}ft)`),
+          materials.static.couplings > 0 ? `${materials.static.couplings} Couplings` : null,
+          materials.static.drip > 0 ? `${materials.static.drip} feet of Drip Line` : null,
+          materials.static.swing_pipe > 0 ? `${materials.static.swing_pipe} feet of Swing Pipe` : null,
+          materials.static.sprinklers > 0 ? `${materials.static.sprinklers} Sprinkler Heads` : null
+        ].filter(Boolean).join(', ');
+
+        const systemPrompt = "You are a professional sprinkler system estimator and report writer. Your task is to take a list of materials used for a job and generate a concise, professional, single-paragraph job description suitable for an invoice or permanent project record. Do not include pricing or cost information.";
+        const userQuery = `Generate a job description for an installation project using the following materials: ${compiled}.`;
+
+        const apiKey = ""; // environment-injected
+        const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-05-20:generateContent?key=${apiKey}`;
+
+        const payload = { contents: [{ parts: [{ text: userQuery }] }], systemInstruction: { parts: [{ text: systemPrompt }] } };
+        const resp = await fetch(apiUrl, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+        const resJson = await resp.json();
+        const out = resJson.candidates?.[0]?.content?.parts?.[0]?.text;
+        text.textContent = out || 'Error: Could not generate description. Check API connection.';
+      } catch (err) {
+        console.error(err);
+        text.textContent = 'An error occurred while connecting to the AI service.';
+      } finally {
+        btn.disabled = false; btn.classList.remove('opacity-50');
+      }
+    };
+
+    const resetCalculator = () => {
+      document.getElementById('selling-price').value = '';
+      ['couplings-qty','drip-qty','swing-pipe-qty','sprinklers-qty'].forEach(id => document.getElementById(id).value = 0);
+      document.getElementById('electrical-container').innerHTML = '';
+      document.getElementById('pipe-container').innerHTML = '';
+      document.getElementById('job-description-text').textContent = '';
+      document.getElementById('job-description-card').classList.add('hidden');
+      window.lastCalculatedMaterials = null;
+      showStep('step-greeting');
+    };
+  </script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf-autotable/3.5.25/jspdf.plugin.autotable.min.js"></script>
+
+  <style>
+    @import url('https://fonts.googleapis.com/css2?family=Inter:wght@100..900&display=swap');
+    body { font-family: Inter, system-ui, -apple-system, Segoe UI, Roboto, Arial, sans-serif; background-color: #f7f9fc; }
+    .scroll-container { max-height: 250px; overflow-y: auto; }
+  </style>
+</head>
+<body class="p-4 md:p-8 min-h-screen">
+  <div class="max-w-4xl mx-auto">
+    <!-- Header -->
+    <header class="text-center mb-10">
+      <h1 class="text-4xl font-extrabold text-sky-800">Sprinkler Profit Calculator</h1>
+      <p class="text-xl text-gray-500 mt-2">Find your margin, track your jobs.</p>
+    </header>
+
+    <div id="error-message" class="hidden bg-red-100 border border-red-400 text-red-700 px-4 py-3 rounded relative mb-6" role="alert"></div>
+
+    <!-- Step 1 -->
+    <div id="step-greeting" class="p-6 md:p-10 bg-white shadow-xl rounded-2xl">
+      <h2 id="greeting-text" class="text-3xl font-bold text-gray-700 mb-6">Good day</h2>
+      <p class="text-gray-600 mb-6">Enter the final selling price to the client.</p>
+      <div class="space-y-4">
+        <label for="selling-price" class="block text-sm font-medium text-gray-700">Total Selling Price ($)</label>
+        <input type="number" id="selling-price" min="0" step="0.01" placeholder="e.g., 2500.00" class="w-full p-3 border border-gray-300 rounded-lg shadow-sm focus:ring-sky-500 focus:border-sky-500">
+      </div>
+      <div class="mt-8">
+        <button id="submit-price" class="w-full bg-sky-600 hover:bg-sky-700 text-white font-bold py-3 px-4 rounded-xl shadow-lg">Next: Select Materials →</button>
+      </div>
+    </div>
+
+    <!-- Step 2 -->
+    <div id="step-materials" class="hidden p-6 md:p-10 bg-white shadow-xl rounded-2xl">
+      <h2 class="text-3xl font-bold text-gray-700 mb-2">Step 2: Material Costs</h2>
+      <p class="text-gray-600 mb-8">Enter quantities (items or feet) used for this job.</p>
+
+      <div class="space-y-8">
+        <div class="border-b pb-6 border-gray-200">
+          <h3 class="text-xl font-semibold text-sky-700 mb-4">1. Electrical Items</h3>
+          <div id="electrical-container" class="space-y-3"></div>
+          <button type="button" data-add-type="electrical" class="mt-3 text-sm font-medium text-sky-600 hover:text-sky-800">+ Add Another Electrical Item</button>
+        </div>
+
+        <div class="border-b pb-6 border-gray-200">
+          <h3 class="text-xl font-semibold text-sky-700 mb-4">2. Pipe (Feet)</h3>
+          <div id="pipe-container" class="space-y-3"></div>
+          <button type="button" data-add-type="pipe" class="mt-3 text-sm font-medium text-sky-600 hover:text-sky-800">+ Add Another Pipe Type</button>
+        </div>
+
+        <div class="grid grid-cols-1 md:grid-cols-2 gap-6">
+          <div class="space-y-2">
+            <label class="block text-sm font-medium text-gray-700">Couplings (Items)</label>
+            <div class="flex items-center bg-gray-50 border border-gray-300 rounded-lg shadow-sm">
+              <button type="button" class="qty-btn p-3 text-lg font-bold text-gray-600 rounded-l-lg hover:bg-gray-200" data-action="decrement" data-target="couplings-qty">-</button>
+              <input type="number" id="couplings-qty" min="0" value="0" class="w-full text-center p-3 focus:outline-none bg-transparent" placeholder="Qty">
+              <button type="button" class="qty-btn p-3 text-lg font-bold text-gray-600 rounded-r-lg hover:bg-gray-200" data-action="increment" data-target="couplings-qty">+</button>
+            </div>
+          </div>
+          <div class="space-y-2">
+            <label class="block text-sm font-medium text-gray-700">Drip (Feet)</label>
+            <div class="flex items-center bg-gray-50 border border-gray-300 rounded-lg shadow-sm">
+              <button type="button" class="qty-btn p-3 text-lg font-bold text-gray-600 rounded-l-lg hover:bg-gray-200" data-action="decrement" data-target="drip-qty">-</button>
+              <input type="number" id="drip-qty" min="0" value="0" class="w-full text-center p-3 focus:outline-none bg-transparent" placeholder="Feet">
+              <button type="button" class="qty-btn p-3 text-lg font-bold text-gray-600 rounded-r-lg hover:bg-gray-200" data-action="increment" data-target="drip-qty">+</button>
+            </div>
+          </div>
+          <div class="space-y-2">
+            <label class="block text-sm font-medium text-gray-700">Swing Pipe (Feet)</label>
+            <div class="flex items-center bg-gray-50 border border-gray-300 rounded-lg shadow-sm">
+              <button type="button" class="qty-btn p-3 text-lg font-bold text-gray-600 rounded-l-lg hover:bg-gray-200" data-action="decrement" data-target="swing-pipe-qty">-</button>
+              <input type="number" id="swing-pipe-qty" min="0" value="0" class="w-full text-center p-3 focus:outline-none bg-transparent" placeholder="Feet">
+              <button type="button" class="qty-btn p-3 text-lg font-bold text-gray-600 rounded-r-lg hover:bg-gray-200" data-action="increment" data-target="swing-pipe-qty">+</button>
+            </div>
+          </div>
+          <div class="space-y-2">
+            <label class="block text-sm font-medium text-gray-700">Sprinklers (Heads/Items)</label>
+            <div class="flex items-center bg-gray-50 border border-gray-300 rounded-lg shadow-sm">
+              <button type="button" class="qty-btn p-3 text-lg font-bold text-gray-600 rounded-l-lg hover:bg-gray-200" data-action="decrement" data-target="sprinklers-qty">-</button>
+              <input type="number" id="sprinklers-qty" min="0" value="0" class="w-full text-center p-3 focus:outline-none bg-transparent" placeholder="Qty">
+              <button type="button" class="qty-btn p-3 text-lg font-bold text-gray-600 rounded-r-lg hover:bg-gray-200" data-action="increment" data-target="sprinklers-qty">+</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="mt-10">
+        <button id="calculate-profit-btn" class="w-full bg-green-600 hover:bg-green-700 text-white font-bold py-3 px-4 rounded-xl shadow-lg">Calculate Profit →</button>
+      </div>
+    </div>
+
+    <!-- Step 3 -->
+    <div id="step-results" class="hidden">
+      <div id="results-box" class="p-6 md:p-8 bg-white shadow-xl rounded-2xl mb-8">
+        <h2 class="text-3xl font-bold text-gray-700 mb-6 border-b pb-3">Profit Calculation Summary</h2>
+
+        <p class="text-xs text-center text-sky-600 mb-4 font-medium py-2 rounded-lg bg-sky-50 border border-sky-200">
+          Your calculation is saved to Firestore (if configured). Auto-logs to Google Sheets after each calculation.
+        </p>
+
+        <div class="grid grid-cols-1 md:grid-cols-2 gap-6">
+          <div>
+            <h3 class="text-xl font-semibold text-sky-800 mb-4">Financial Overview</h3>
+            <div class="space-y-2 text-gray-800">
+              <div class="flex justify-between border-b pb-1"><span>Job Selling Price:</span><span id="result-selling-price" class="font-semibold text-lg text-sky-600"></span></div>
+              <div class="flex justify-between"><span>Material Cost:</span><span id="result-material-cost"></span></div>
+              <div class="flex justify-between"><span>Fixed Deduction ($650):</span><span id="result-fixed-deduction"></span></div>
+              <div class="flex justify-between border-b pb-2"><span>Florida Sales Tax (13.5%):</span><span id="result-sales-tax"></span></div>
+              <div class="flex justify-between pt-2 border-t font-bold"><span>TOTAL EXPENSES:</span><span id="result-total-expenses" class="text-red-700"></span></div>
+            </div>
+
+            <div class="mt-6 p-4 rounded-xl bg-gray-50 border border-gray-200">
+              <div class="flex justify-between items-center mb-1">
+                <span class="text-lg font-bold text-gray-700">NET PROFIT:</span>
+                <span id="result-net-profit" class="text-2xl font-extrabold"></span>
+              </div>
+              <div class="flex justify-between items-center">
+                <span class="text-sm font-medium text-gray-500">PROFIT MARGIN:</span>
+                <span id="result-profit-margin" class="text-xl font-bold"></span>
+              </div>
+            </div>
+
+            <div class="mt-6">
+              <button id="generate-job-desc-btn" class="w-full bg-blue-500 hover:bg-blue-600 text-white font-medium py-2 px-4 rounded-lg shadow-md text-sm">Generate Job Description</button>
+              <div id="job-description-card" class="hidden mt-4 p-4 bg-yellow-50 border border-yellow-200 rounded-lg">
+                <h4 class="text-sm font-semibold text-yellow-800 mb-2">Job Scope Summary:</h4>
+                <p id="job-description-text" class="text-sm text-gray-700 italic"></p>
+              </div>
+            </div>
+          </div>
+
+          <div>
+            <h3 class="text-xl font-semibold text-sky-800 mb-4">Material Cost Breakdown</h3>
+            <div class="scroll-container bg-gray-50 p-3 rounded-lg border border-gray-200" id="material-breakdown"></div>
+            <div class="mt-4 flex flex-col space-y-2">
+              <button id="export-pdf-btn" class="bg-red-600 hover:bg-red-700 text-white font-medium py-2 px-4 rounded-lg shadow-md text-sm">Download PDF Report</button>
+              <button id="log-to-sheets-btn" class="bg-green-600 hover:bg-green-700 text-white font-medium py-2 px-4 rounded-lg shadow-md text-sm">Log to Google Sheets (Automated)</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="p-6 md:p-8 bg-white shadow-xl rounded-2xl mb-8">
+        <h2 class="text-2xl font-bold text-gray-700 mb-6">Monthly Profit Tracker</h2>
+        <div class="flex justify-between items-center mb-4">
+          <button id="prev-month-btn" class="text-sky-600 hover:text-sky-800 p-2 rounded-full">◀</button>
+          <h3 id="calendar-month-year" class="text-xl font-bold text-gray-800">Month Year</h3>
+          <button id="next-month-btn" class="text-sky-600 hover:text-sky-800 p-2 rounded-full">▶</button>
+        </div>
+        <div class="grid grid-cols-7 gap-2 text-center text-sm font-semibold text-gray-500 mb-2">
+          <span>Sun</span><span>Mon</span><span>Tue</span><span>Wed</span><span>Thu</span><span>Fri</span><span>Sat</span>
+        </div>
+        <div id="calendar-grid" class="grid grid-cols-7 gap-2"></div>
+        <div class="mt-6 pt-4 border-t border-gray-200">
+          <div class="flex justify-between items-center text-lg font-medium text-gray-700 mb-2">
+            <span>Monthly Gross Revenue:</span>
+            <span id="monthly-gross-revenue" class="font-extrabold text-sky-700"></span>
+          </div>
+          <div class="flex justify-between items-center text-xl font-bold">
+            <span>Monthly Total Profit:</span>
+            <span id="monthly-total-profit" class="font-extrabold text-green-600"></span>
+          </div>
+        </div>
+      </div>
+
+      <div class="p-6 md:p-8 bg-white shadow-xl rounded-2xl mb-8">
+        <h2 class="text-2xl font-bold text-gray-700 mb-4">Recent Job History (Last 10)</h2>
+        <div class="overflow-x-auto">
+          <table class="min-w-full divide-y divide-gray-200">
+            <thead class="bg-gray-50">
+              <tr>
+                <th class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">#</th>
+                <th class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Date/Time</th>
+                <th class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Price</th>
+                <th class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Expenses</th>
+                <th class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Profit ($)</th>
+                <th class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Margin (%)</th>
+              </tr>
+            </thead>
+            <tbody id="history-table-body" class="bg-white divide-y divide-gray-200"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="mt-8 text-center">
+        <button id="start-new-calc-btn" class="bg-sky-600 hover:bg-sky-700 text-white font-bold py-3 px-8 rounded-xl shadow-lg">
+          Start New Calculation
+        </button>
+      </div>
+    </div>
+  </div>
+</body>
+</html>
